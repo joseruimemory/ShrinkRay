@@ -28,6 +28,61 @@ enum ShrinkError: LocalizedError {
     }
 }
 
+/// Medida personalizada opcional (largura e/ou altura) com opção de manter a proporção original.
+struct ShrinkCustomSize: Equatable, Sendable {
+    let width: Int?
+    let height: Int?
+    let preserveAspect: Bool
+
+    init(width: Int?, height: Int?, preserveAspect: Bool) {
+        self.width = width.flatMap { $0 > 0 ? max(16, min(16_384, $0)) : nil }
+        self.height = height.flatMap { $0 > 0 ? max(16, min(16_384, $0)) : nil }
+        self.preserveAspect = preserveAspect
+    }
+
+    var isValid: Bool { width != nil || height != nil }
+
+    var displayLabel: String {
+        switch (width, height) {
+        case let (w?, h?): return preserveAspect ? "≤\(w)×\(h)" : "\(w)×\(h)"
+        case let (w?, nil): return "\(w)×auto"
+        case let (nil, h?): return "auto×\(h)"
+        case (nil, nil): return "AUTO"
+        }
+    }
+
+    var fileTag: String {
+        switch (width, height) {
+        case let (w?, h?): return preserveAspect ? "fit_\(w)x\(h)" : "\(w)x\(h)"
+        case let (w?, nil): return "w\(w)"
+        case let (nil, h?): return "h\(h)"
+        case (nil, nil): return "custom"
+        }
+    }
+
+    func resolvedDimensions(sourceWidth sw: Int, sourceHeight sh: Int) -> (width: Int, height: Int) {
+        let safeW = max(1, sw)
+        let safeH = max(1, sh)
+        guard preserveAspect else {
+            return (width ?? safeW, height ?? safeH)
+        }
+        let aspect = Double(safeW) / Double(safeH)
+        switch (width, height) {
+        case let (w?, h?):
+            let scale = min(1.0, min(Double(w) / Double(safeW), Double(h) / Double(safeH)))
+            return (max(1, Int((Double(safeW) * scale).rounded())), max(1, Int((Double(safeH) * scale).rounded())))
+        case let (w?, nil):
+            let targetW = min(safeW, w)
+            return (targetW, max(1, Int((Double(targetW) / aspect).rounded())))
+        case let (nil, h?):
+            let targetH = min(safeH, h)
+            return (max(1, Int((Double(targetH) * aspect).rounded())), targetH)
+        case (nil, nil):
+            return (safeW, safeH)
+        }
+    }
+}
+
 /// Motor nativo `ImageIO` + `CoreGraphics` de encolhimento:
 /// - Lê HEIC, ProRAW/RAW, PNG, JPEG, TIFF, WebP, GIF, BMP.
 /// - Respeita orientação EXIF e nunca amplia fotos já mais pequenas que o limite.
@@ -74,6 +129,7 @@ enum ShrinkEngine {
     static func shrink(
         sourceURL: URL,
         power: ShrinkPower,
+        customSize: ShrinkCustomSize? = nil,
         stripMetadata: Bool,
         outputDirectory: URL,
         nameSuffix: String? = nil,
@@ -85,7 +141,7 @@ enum ShrinkEngine {
 
         let info = inspectImage(at: sourceURL)
         let originalLongest = max(info.width, info.height)
-        let targetMaxPixel = originalLongest > 0 ? min(originalLongest, power.maxDimension) : power.maxDimension
+        let activeCustom = (customSize?.isValid == true) ? customSize : nil
 
         let sourceType = CGImageSourceGetType(source) as String?
         let isAlreadyJPEG = (sourceType == UTType.jpeg.identifier)
@@ -93,19 +149,54 @@ enum ShrinkEngine {
         let hasGPS = originalProps?[kCGImagePropertyGPSDictionary] != nil
         let orientation = (originalProps?[kCGImagePropertyOrientation] as? Int) ?? 1
 
-        let decodeOptions: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: targetMaxPixel,
-            kCGImageSourceShouldCacheImmediately: true
-        ]
-
-        guard let resizedCG = CGImageSourceCreateThumbnailAtIndex(source, 0, decodeOptions as CFDictionary) else {
-            throw ShrinkError.unreadableImage(sourceURL.lastPathComponent)
+        let srgbImage: CGImage
+        if let activeCustom {
+            let fullMax = max(1, originalLongest)
+            let fullOpts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: fullMax,
+                kCGImageSourceShouldCacheImmediately: true
+            ]
+            guard let oriented = CGImageSourceCreateThumbnailAtIndex(source, 0, fullOpts as CFDictionary)
+                ?? CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+                throw ShrinkError.unreadableImage(sourceURL.lastPathComponent)
+            }
+            let targetDim = activeCustom.resolvedDimensions(sourceWidth: oriented.width, sourceHeight: oriented.height)
+            let croppedInput: CGImage
+            if activeCustom.preserveAspect {
+                croppedInput = oriented
+            } else {
+                let sw = Double(oriented.width), sh = Double(oriented.height)
+                let targetAspect = Double(targetDim.width) / Double(max(1, targetDim.height))
+                let sourceAspect = sw / max(1.0, sh)
+                let cropW = sourceAspect > targetAspect ? sh * targetAspect : sw
+                let cropH = sourceAspect > targetAspect ? sh : sw / targetAspect
+                let rect = CGRect(
+                    x: ((sw - cropW) / 2.0).rounded(.down),
+                    y: ((sh - cropH) / 2.0).rounded(.down),
+                    width: max(1.0, cropW.rounded()),
+                    height: max(1.0, cropH.rounded())
+                )
+                croppedInput = oriented.cropping(to: rect) ?? oriented
+            }
+            guard let rendered = renderSRGB(croppedInput, width: targetDim.width, height: targetDim.height) else {
+                throw ShrinkError.encodeFailed(sourceURL.lastPathComponent)
+            }
+            srgbImage = rendered
+        } else {
+            let targetMaxPixel = originalLongest > 0 ? min(originalLongest, power.maxDimension) : power.maxDimension
+            let decodeOptions: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: targetMaxPixel,
+                kCGImageSourceShouldCacheImmediately: true
+            ]
+            guard let resizedCG = CGImageSourceCreateThumbnailAtIndex(source, 0, decodeOptions as CFDictionary) else {
+                throw ShrinkError.unreadableImage(sourceURL.lastPathComponent)
+            }
+            srgbImage = convertToSRGB(resizedCG) ?? resizedCG
         }
-
-        // Converter para sRGB (evita fotos deslavadas ou escuras em Proton Mail / Windows)
-        let srgbImage = convertToSRGB(resizedCG) ?? resizedCG
 
         try FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
         let baseName = sourceURL.deletingPathExtension().lastPathComponent + (nameSuffix ?? "")
@@ -146,7 +237,7 @@ enum ShrinkEngine {
         // Proteção anti-inchaço: se já era um JPEG dentro do limite, sem GPS por limpar e sem rotação pendente,
         // e a recodificação não reduziu o peso, mantemos os bytes originais em vez de inchar o ficheiro.
         let needsStrip = stripMetadata && hasGPS
-        let noResizeNeeded = originalLongest > 0 && originalLongest <= power.maxDimension
+        let noResizeNeeded = activeCustom == nil && originalLongest > 0 && originalLongest <= power.maxDimension
         if isAlreadyJPEG && noResizeNeeded && !needsStrip && orientation == 1 && info.bytes > 0 && outBytes >= info.bytes {
             try? FileManager.default.removeItem(at: destURL)
             if skipCopyWhenKeptOriginal {
@@ -179,9 +270,11 @@ enum ShrinkEngine {
     }
 
     private static func convertToSRGB(_ image: CGImage) -> CGImage? {
+        renderSRGB(image, width: image.width, height: image.height)
+    }
+
+    private static func renderSRGB(_ image: CGImage, width: Int, height: Int) -> CGImage? {
         guard let srgb = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
-        let width = image.width
-        let height = image.height
         guard let ctx = CGContext(
             data: nil,
             width: width,
@@ -191,10 +284,10 @@ enum ShrinkEngine {
             space: srgb,
             bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
         ) else { return nil }
-        // Fundo branco limpo para PNGs com transparência convertidos para JPEG
         ctx.setFillColor(CGColor(colorSpace: srgb, components: [1, 1, 1, 1])!)
         ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
         ctx.interpolationQuality = .high
+        ctx.setShouldAntialias(true)
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
         return ctx.makeImage()
     }

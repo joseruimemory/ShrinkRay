@@ -25,6 +25,65 @@ final class ShrinkRayViewModel {
     var autoZap: Bool = false {
         didSet { UserDefaults.standard.set(autoZap, forKey: "sr.autoZap") }
     }
+    var customSizeEnabled: Bool = false {
+        didSet {
+            UserDefaults.standard.set(customSizeEnabled, forKey: "sr.customEnabled")
+            rearmShrunkItems()
+        }
+    }
+    var customWidth: Int? = 1760 {
+        didSet {
+            UserDefaults.standard.set(customWidth ?? 0, forKey: "sr.customW")
+            if customSizeEnabled { rearmShrunkItems() }
+        }
+    }
+    var customHeight: Int? = 780 {
+        didSet {
+            UserDefaults.standard.set(customHeight ?? 0, forKey: "sr.customH")
+            if customSizeEnabled { rearmShrunkItems() }
+        }
+    }
+    var customPreserveAspect: Bool = true {
+        didSet {
+            UserDefaults.standard.set(customPreserveAspect, forKey: "sr.customPreserveAspect")
+            if customSizeEnabled { rearmShrunkItems() }
+        }
+    }
+    var showingCustomSheet: Bool = false
+
+    var activeCustomSize: ShrinkCustomSize? {
+        guard customSizeEnabled else { return nil }
+        let s = ShrinkCustomSize(width: customWidth, height: customHeight, preserveAspect: customPreserveAspect)
+        return s.isValid ? s : nil
+    }
+
+    private func rearmShrunkItems() {
+        for i in items.indices where items[i].status == .shrunk {
+            items[i].status = .armed
+        }
+    }
+
+    func applyCustomSize(width: Int?, height: Int?, preserveAspect: Bool) {
+        let cleanW = width.flatMap { $0 > 0 ? max(16, min(16_384, $0)) : nil }
+        let cleanH = height.flatMap { $0 > 0 ? max(16, min(16_384, $0)) : nil }
+        if !preserveAspect {
+            customWidth = cleanW ?? 1760
+            customHeight = cleanH ?? 780
+        } else {
+            customWidth = (cleanW == nil && cleanH == nil) ? 1760 : cleanW
+            customHeight = cleanH
+        }
+        customPreserveAspect = preserveAspect
+        customSizeEnabled = true
+        showingCustomSheet = false
+        RaySoundEngine.shared.playPowerClick(power: selectedPower)
+    }
+
+    func disableCustomSize() {
+        customSizeEnabled = false
+        showingCustomSheet = false
+        RaySoundEngine.shared.playPowerClick(power: selectedPower)
+    }
     var isMuted: Bool = false {
         didSet {
             UserDefaults.standard.set(isMuted, forKey: "sr.muted")
@@ -54,6 +113,18 @@ final class ShrinkRayViewModel {
             self.stripMetadata = UserDefaults.standard.bool(forKey: "sr.stripMetadata")
         }
         self.autoZap = UserDefaults.standard.bool(forKey: "sr.autoZap")
+        self.customSizeEnabled = UserDefaults.standard.bool(forKey: "sr.customEnabled")
+        if UserDefaults.standard.object(forKey: "sr.customW") != nil {
+            let w = UserDefaults.standard.integer(forKey: "sr.customW")
+            self.customWidth = w > 0 ? w : nil
+        }
+        if UserDefaults.standard.object(forKey: "sr.customH") != nil {
+            let h = UserDefaults.standard.integer(forKey: "sr.customH")
+            self.customHeight = h > 0 ? h : nil
+        }
+        if UserDefaults.standard.object(forKey: "sr.customPreserveAspect") != nil {
+            self.customPreserveAspect = UserDefaults.standard.bool(forKey: "sr.customPreserveAspect")
+        }
         self.isMuted = UserDefaults.standard.bool(forKey: "sr.muted")
         RaySoundEngine.shared.isMuted = self.isMuted
         self.lifetimeBytesSaved = Int64(UserDefaults.standard.integer(forKey: "sr.lifetimeBytesLo"))
@@ -181,6 +252,7 @@ final class ShrinkRayViewModel {
         isZapping = true
         statusBanner = nil
         let power = selectedPower
+        let custom = activeCustomSize
         let strip = stripMetadata
         let runDir = sessionFolder.appendingPathComponent(UUID().uuidString.prefix(6).description, isDirectory: true)
 
@@ -205,6 +277,7 @@ final class ShrinkRayViewModel {
                         try ShrinkEngine.shrink(
                             sourceURL: sourceURL,
                             power: power,
+                            customSize: custom,
                             stripMetadata: strip,
                             outputDirectory: runDir
                         )
@@ -263,15 +336,17 @@ final class ShrinkRayViewModel {
     /// e regista no histórico e odómetro da app.
     func zapFromDesktop(url: URL, power: ShrinkPower) async -> DesktopShotSummary? {
         let info = ShrinkEngine.inspectImage(at: url)
+        let custom = activeCustomSize
         let strip = stripMetadata
         let folder = url.deletingLastPathComponent()
-        let suffix = "_\(power.rawValue)"
+        let suffix = custom.map { "_\($0.fileTag)" } ?? "_\(power.rawValue)"
 
         let outcome: Result<ShrinkResult, Error> = await Task.detached(priority: .userInitiated) {
             Result {
                 try ShrinkEngine.shrink(
                     sourceURL: url,
                     power: power,
+                    customSize: custom,
                     stripMetadata: strip,
                     outputDirectory: folder,
                     nameSuffix: suffix,

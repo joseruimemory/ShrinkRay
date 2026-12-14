@@ -5,6 +5,10 @@ import UniformTypeIdentifiers
 struct ShrinkRayView: View {
     @Bindable var vm: ShrinkRayViewModel
     @State private var isDropTargeted = false
+    @State private var draftWidth = "1760"
+    @State private var draftHeight = "780"
+    @State private var draftPreserveAspect = true
+    @State private var isSyncingFields = false
 
     var body: some View {
         ZStack {
@@ -28,6 +32,9 @@ struct ShrinkRayView: View {
         .frame(width: SRTheme.windowWidth, height: SRTheme.windowHeight)
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
             handleDrop(providers)
+        }
+        .sheet(isPresented: $vm.showingCustomSheet) {
+            customDimensionsSheet
         }
     }
 
@@ -280,40 +287,44 @@ struct ShrinkRayView: View {
                       : "A preservar metadados EXIF originais")
 
                 Button {
-                    vm.autoZap.toggle()
+                    openCustomEditor()
                 } label: {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 5) {
                         Circle()
-                            .fill(vm.autoZap ? SRTheme.rayVermilion : SRTheme.hairlineStrong)
+                            .fill(vm.customSizeEnabled ? SRTheme.rayVermilion : SRTheme.hairlineStrong)
                             .frame(width: 5.5, height: 5.5)
-                        Text("AUTO-ZAP")
+                        Text(vm.activeCustomSize?.displayLabel ?? "MEDIDA")
                             .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                            .tracking(0.5)
-                            .foregroundColor(vm.autoZap ? SRTheme.ink : SRTheme.inkSoft)
+                            .tracking(0.4)
+                            .foregroundColor(vm.customSizeEnabled ? SRTheme.ink : SRTheme.inkSoft)
                             .lineLimit(1)
                         Spacer(minLength: 0)
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundColor(vm.customSizeEnabled ? SRTheme.rayVermilion : SRTheme.inkMuted)
                     }
                     .padding(.horizontal, 8)
                     .frame(width: SRTheme.twoColWidth, height: 32)
                     .background(
                         RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .fill(vm.autoZap ? SRTheme.card : SRTheme.recess.opacity(0.7))
+                            .fill(vm.customSizeEnabled ? SRTheme.card : SRTheme.recess.opacity(0.7))
                     )
                     .overlay(
                         RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .strokeBorder(vm.autoZap ? SRTheme.ink : SRTheme.hairlineStrong, lineWidth: vm.autoZap ? 1.15 : 0.75)
+                            .strokeBorder(vm.customSizeEnabled ? SRTheme.ink : SRTheme.hairlineStrong, lineWidth: vm.customSizeEnabled ? 1.15 : 0.75)
                     )
                 }
                 .buttonStyle(.plain)
-                .help("Disparar automaticamente ao carregar fotos")
+                .help("Definir medida personalizada L×A com ou sem proporção fixa (⌘K)")
             }
 
             Spacer().frame(height: 16)
 
             HStack(spacing: 12) {
                 ForEach(ShrinkPower.allCases) { power in
-                    let isSelected = vm.selectedPower == power
+                    let isSelected = !vm.customSizeEnabled && vm.selectedPower == power
                     Button {
+                        vm.customSizeEnabled = false
                         vm.selectedPower = power
                     } label: {
                         VStack(spacing: 2) {
@@ -423,6 +434,118 @@ struct ShrinkRayView: View {
         }
         .padding(.horizontal, SRTheme.margin)
         .frame(height: 60)
+    }
+
+    private func openCustomEditor() {
+        isSyncingFields = true
+        draftWidth = vm.customWidth.map(String.init) ?? ""
+        draftHeight = vm.customHeight.map(String.init) ?? ""
+        draftPreserveAspect = vm.customPreserveAspect
+        isSyncingFields = false
+        vm.showingCustomSheet = true
+    }
+
+    private var firstItemSize: (width: Int, height: Int)? {
+        guard let first = vm.items.first, first.originalWidth > 0, first.originalHeight > 0 else { return nil }
+        return (first.originalWidth, first.originalHeight)
+    }
+
+    private var customDimensionsSheet: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("MEDIDA CUSTOM")
+                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                    .tracking(1.0)
+                    .foregroundColor(SRTheme.ink)
+                Spacer()
+                if let src = firstItemSize {
+                    Text("Orig: \(src.width)×\(src.height)")
+                        .font(.system(size: 9.5, design: .monospaced))
+                        .foregroundColor(SRTheme.inkMuted)
+                }
+            }
+
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("LARGURA (px)")
+                        .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                        .foregroundColor(SRTheme.inkMuted)
+                    TextField("auto", text: $draftWidth)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12, design: .monospaced))
+                        .onChange(of: draftWidth) { _, newVal in
+                            guard !isSyncingFields, draftPreserveAspect, let src = firstItemSize,
+                                  let w = Int(newVal.trimmingCharacters(in: .whitespaces)), w > 0 else { return }
+                            isSyncingFields = true
+                            draftHeight = "\(max(1, Int((Double(w) * Double(src.height) / Double(src.width)).rounded())))"
+                            isSyncingFields = false
+                        }
+                }
+
+                VStack(spacing: 2) {
+                    Spacer().frame(height: 14)
+                    Button {
+                        draftPreserveAspect.toggle()
+                    } label: {
+                        Image(systemName: draftPreserveAspect ? "lock.fill" : "lock.open")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(draftPreserveAspect ? SRTheme.rayVermilion : SRTheme.inkMuted)
+                            .frame(width: 26, height: 24)
+                    }
+                    .buttonStyle(SRKeycapButtonStyle(isActive: false, isCompact: true))
+                    .help(draftPreserveAspect ? "A manter proporção original" : "Recorte exacto L×A (livre)")
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("ALTURA (px)")
+                        .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                        .foregroundColor(SRTheme.inkMuted)
+                    TextField("auto", text: $draftHeight)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12, design: .monospaced))
+                        .onChange(of: draftHeight) { _, newVal in
+                            guard !isSyncingFields, draftPreserveAspect, let src = firstItemSize,
+                                  let h = Int(newVal.trimmingCharacters(in: .whitespaces)), h > 0 else { return }
+                            isSyncingFields = true
+                            draftWidth = "\(max(1, Int((Double(h) * Double(src.width) / Double(src.height)).rounded())))"
+                            isSyncingFields = false
+                        }
+                }
+            }
+
+            Toggle(isOn: $draftPreserveAspect) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Manter proporção")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(SRTheme.ink)
+                    Text(draftPreserveAspect
+                         ? "Redimensiona mantendo a proporção sem cortar (podes deixar um campo vazio)."
+                         : "Recorte exacto L×A (cover-fill centrado sem distorção).")
+                        .font(.system(size: 9.5))
+                        .foregroundColor(SRTheme.inkMuted)
+                }
+            }
+            .toggleStyle(.checkbox)
+
+            HStack {
+                if vm.customSizeEnabled {
+                    Button("Usar Nano/Micro/Macro") { vm.disableCustomSize() }
+                        .buttonStyle(SRKeycapButtonStyle(isCompact: true))
+                }
+                Spacer()
+                Button("Cancelar") { vm.showingCustomSheet = false }
+                    .buttonStyle(SRKeycapButtonStyle(isCompact: true))
+                Button("Aplicar") {
+                    let w = Int(draftWidth.trimmingCharacters(in: .whitespaces))
+                    let h = Int(draftHeight.trimmingCharacters(in: .whitespaces))
+                    vm.applyCustomSize(width: w, height: h, preserveAspect: draftPreserveAspect)
+                }
+                .buttonStyle(SRKeycapButtonStyle(isActive: true, isCompact: true))
+            }
+        }
+        .padding(20)
+        .frame(width: 320)
+        .background(SRTheme.chassis)
     }
 
     private func handleDrop(_ providers: [NSItemProvider]) -> Bool {

@@ -123,10 +123,20 @@ struct ShrinkRayApp: App {
             CommandMenu("Potência") {
                 ForEach(Array(ShrinkPower.allCases.enumerated()), id: \.element.id) { idx, power in
                     Button("\(power.title) (\(power.pixelLabel) · \(power.roleLabel))") {
+                        vm.customSizeEnabled = false
                         vm.selectedPower = power
                     }
                     .keyboardShortcut(KeyEquivalent(Character("\(idx + 1)")), modifiers: .command)
                 }
+                Divider()
+                Button("Medida Custom (L×A)…") {
+                    vm.showingCustomSheet = true
+                }
+                .keyboardShortcut("k", modifiers: .command)
+                Toggle("Auto-Zap ao carregar", isOn: Binding(
+                    get: { vm.autoZap },
+                    set: { vm.autoZap = $0 }
+                ))
             }
 
             CommandMenu("Dev") {
